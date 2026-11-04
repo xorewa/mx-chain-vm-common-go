@@ -122,6 +122,14 @@ func (e *esdtNFTMultiTransfer) ProcessBuiltinFunction(
 	acntSnd, acntDst vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, acntDst, vmInput, nil)
+}
+
+func (e *esdtNFTMultiTransfer) processBuiltinFunction(
+	acntSnd, acntDst vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtTransferAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -134,7 +142,7 @@ func (e *esdtNFTMultiTransfer) ProcessBuiltinFunction(
 	}
 
 	if bytes.Equal(vmInput.CallerAddr, vmInput.RecipientAddr) {
-		return e.processESDTNFTMultiTransferOnSenderShard(acntSnd, vmInput)
+		return e.processESDTNFTMultiTransferOnSenderShard(acntSnd, vmInput, admission)
 	}
 
 	// in cross shard NFT transfer the sender account must be nil
@@ -165,6 +173,21 @@ func (e *esdtNFTMultiTransfer) ProcessBuiltinFunction(
 	vmOutput.Logs = make([]*vmcommon.LogEntry, 0, numOfTransfers)
 	startIndex := uint64(1)
 
+	var prepared []*preparedESDTReceiverLeg
+	if admission != nil {
+		prepared = make([]*preparedESDTReceiverLeg, numOfTransfers)
+		transfers := make([]*vmcommon.ESDTTransfer, numOfTransfers)
+		for i := uint64(0); i < numOfTransfers; i++ {
+			prepared[i], err = e.parseESDTReceiverLeg(vmInput, startIndex+i*argumentsPerTransfer)
+			if err != nil {
+				return nil, err
+			}
+			transfers[i] = prepared[i].transfer
+		}
+		if err = admission.check(vmInput, vmInput.RecipientAddr, int(minNumOfArguments), transfers, vmInput.CallerAddr); err != nil {
+			return nil, err
+		}
+	}
 	err = e.payableHandler.CheckPayable(vmInput, vmInput.RecipientAddr, int(minNumOfArguments))
 	if err != nil {
 		return nil, err
@@ -173,65 +196,26 @@ func (e *esdtNFTMultiTransfer) ProcessBuiltinFunction(
 	topicTokenData := make([]*TopicTokenData, 0)
 	for i := uint64(0); i < numOfTransfers; i++ {
 		tokenStartIndex := startIndex + i*argumentsPerTransfer
-		tokenID := vmInput.Arguments[tokenStartIndex]
-		if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) && !bytes.Equal(e.baseTokenID, tokenID) && !vmcommon.ValidateToken(tokenID) {
-			return nil, ErrInvalidTokenID
-		}
-		nonce := big.NewInt(0).SetBytes(vmInput.Arguments[tokenStartIndex+1]).Uint64()
-
-		esdtTokenKey := append(e.keyPrefix, tokenID...)
-
-		value := big.NewInt(0)
-		if nonce > 0 {
-			esdtTransferData := &esdt.ESDigitalToken{Value: big.NewInt(0)}
-			if len(vmInput.Arguments[tokenStartIndex+2]) > vmcommon.MaxLengthForValueToOptTransfer {
-				marshaledNFTTransfer := vmInput.Arguments[tokenStartIndex+2]
-				err = e.marshaller.Unmarshal(esdtTransferData, marshaledNFTTransfer)
-				if err != nil {
-					return nil, fmt.Errorf("%w for token %s", err, string(tokenID))
-				}
-				if esdtTransferData.Value == nil {
-					return nil, ErrNilValue
-				}
-			} else {
-				esdtTransferData.Value = big.NewInt(0).SetBytes(vmInput.Arguments[tokenStartIndex+2])
-				esdtTransferData.Type = uint32(core.NonFungible)
-				if e.enableEpochsHandler.IsFlagEnabled(DynamicEsdtFlag) {
-					sysData, _ := e.esdtStorageHandler.GetMetaDataFromSystemAccount(esdtTokenKey, nonce)
-					if sysData != nil && sysData.Type != 0 {
-						esdtTransferData.Type = sysData.Type
-						esdtTransferData.TokenMetaData = sysData.TokenMetaData
-						esdtTransferData.Reserved = sysData.Reserved
-					}
-				}
-			}
-
-			value.Set(esdtTransferData.Value)
-			err = e.addNFTToDestination(
-				vmInput.CallerAddr,
-				vmInput.RecipientAddr,
-				acntDst,
-				esdtTransferData,
-				esdtTokenKey,
-				nonce,
-				vmInput.ReturnCallAfterError,
-			)
-			if err != nil {
-				return nil, fmt.Errorf("%w for token %s", err, string(tokenID))
-			}
+		leg := (*preparedESDTReceiverLeg)(nil)
+		if prepared != nil {
+			leg = prepared[i]
 		} else {
-			transferredValue := big.NewInt(0).SetBytes(vmInput.Arguments[tokenStartIndex+2])
-			value.Set(transferredValue)
-
-			if bytes.Equal(e.baseTokenID, tokenID) {
-				err = acntDst.AddToBalance(transferredValue)
-			} else {
-				err = addToESDTBalance(acntDst, esdtTokenKey, transferredValue, e.marshaller, e.globalSettingsHandler, vmInput.ReturnCallAfterError)
-			}
-
+			leg, err = e.parseESDTReceiverLeg(vmInput, tokenStartIndex)
 			if err != nil {
-				return nil, fmt.Errorf("%w for token %s", err, string(tokenID))
+				return nil, err
 			}
+		}
+		tokenID, nonce, value := leg.transfer.ESDTTokenName, leg.transfer.ESDTTokenNonce, leg.transfer.ESDTValue
+		esdtTokenKey := append(e.keyPrefix, tokenID...)
+		if nonce > 0 {
+			err = e.addNFTToDestination(vmInput.CallerAddr, vmInput.RecipientAddr, acntDst, leg.data, esdtTokenKey, nonce, vmInput.ReturnCallAfterError)
+		} else if bytes.Equal(e.baseTokenID, tokenID) {
+			err = acntDst.AddToBalance(value)
+		} else {
+			err = addToESDTBalance(acntDst, esdtTokenKey, value, e.marshaller, e.globalSettingsHandler, vmInput.ReturnCallAfterError)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("%w for token %s", err, string(tokenID))
 		}
 
 		if e.enableEpochsHandler.IsFlagEnabled(ScToScLogEventFlag) {
@@ -291,6 +275,7 @@ func (e *esdtNFTMultiTransfer) ProcessBuiltinFunction(
 func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 	acntSnd vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
+	admission *esdtTransferAdmission,
 ) (*vmcommon.VMOutput, error) {
 	dstAddress := vmInput.Arguments[0]
 	if len(dstAddress) != len(vmInput.CallerAddr) {
@@ -325,6 +310,38 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 		return nil, ErrNotEnoughGas
 	}
 
+	var prepared []*vmcommon.ESDTTransfer
+	if admission != nil {
+		prepared = make([]*vmcommon.ESDTTransfer, numOfTransfers)
+		for i := uint64(0); i < numOfTransfers; i++ {
+			var parseErr error
+			prepared[i], parseErr = e.parseESDTSenderLeg(vmInput, 2+i*argumentsPerTransfer,
+				e.enableEpochsHandler.IsFlagEnabled(ConsistentTokensValuesLengthCheckFlag))
+			if parseErr != nil {
+				return nil, parseErr
+			}
+			leg := prepared[i]
+			if bytes.Equal(leg.ESDTTokenName, e.baseTokenID) {
+				if !e.enableEpochsHandler.IsFlagEnabled(EGLDInESDTMultiTransferFlag) {
+					return nil, computeInsufficientQuantityESDTError(leg.ESDTTokenName, leg.ESDTTokenNonce)
+				}
+				if leg.ESDTTokenNonce != 0 || leg.ESDTTokenType != uint32(core.Fungible) {
+					return nil, ErrInvalidNonce
+				}
+			} else {
+				// Resolve only immutable type here. Mutable balances must still
+				// be read sequentially by the unchanged native effect helper.
+				data, readErr := e.esdtStorageHandler.GetESDTNFTTokenOnSender(acntSnd, append(e.keyPrefix, leg.ESDTTokenName...), leg.ESDTTokenNonce)
+				if readErr != nil {
+					return nil, readErr
+				}
+				leg.ESDTTokenType = data.Type
+			}
+		}
+		if err := admission.check(vmInput, dstAddress, int(minNumOfArguments), prepared, acntSnd.AddressBytes()); err != nil {
+			return nil, err
+		}
+	}
 	acntDst, err := e.loadAccountIfInShard(dstAddress)
 	if err != nil {
 		return nil, err
@@ -346,22 +363,19 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 	startIndex := uint64(2)
 	listEsdtData := make([]*esdt.ESDigitalToken, numOfTransfers)
 	listTransferData := make([]*vmcommon.ESDTTransfer, numOfTransfers)
+	if prepared != nil {
+		listTransferData = prepared
+	}
 
 	isConsistentTokensValuesLenghtCheckEnabled := e.enableEpochsHandler.IsFlagEnabled(ConsistentTokensValuesLengthCheckFlag)
 	topicTokenData := make([]*TopicTokenData, 0)
 	for i := uint64(0); i < numOfTransfers; i++ {
 		tokenStartIndex := startIndex + i*argumentsPerTransfer
-		if len(vmInput.Arguments[tokenStartIndex+2]) > core.MaxLenForESDTIssueMint && isConsistentTokensValuesLenghtCheckEnabled {
-			return nil, fmt.Errorf("%w: max length for a transfer value is %d", ErrInvalidArguments, core.MaxLenForESDTIssueMint)
-		}
-		listTransferData[i] = &vmcommon.ESDTTransfer{
-			ESDTValue:      big.NewInt(0).SetBytes(vmInput.Arguments[tokenStartIndex+2]),
-			ESDTTokenName:  vmInput.Arguments[tokenStartIndex],
-			ESDTTokenType:  0,
-			ESDTTokenNonce: big.NewInt(0).SetBytes(vmInput.Arguments[tokenStartIndex+1]).Uint64(),
-		}
-		if listTransferData[i].ESDTTokenNonce > 0 {
-			listTransferData[i].ESDTTokenType = uint32(core.NonFungible)
+		if admission == nil {
+			listTransferData[i], err = e.parseESDTSenderLeg(vmInput, tokenStartIndex, isConsistentTokensValuesLenghtCheckEnabled)
+			if err != nil {
+				return nil, err
+			}
 		}
 
 		listEsdtData[i], err = e.transferOneTokenOnSenderShard(
@@ -665,4 +679,67 @@ func (e *esdtNFTMultiTransfer) createESDTNFTOutputTransfers(
 // IsInterfaceNil returns true if underlying object in nil
 func (e *esdtNFTMultiTransfer) IsInterfaceNil() bool {
 	return e == nil
+}
+
+// parseESDTSenderLeg is the native sender tuple parse, shared by lazy ordinary
+// execution and complete-vector gated preparation. It never reads a balance.
+func (e *esdtNFTMultiTransfer) parseESDTSenderLeg(input *vmcommon.ContractCallInput, index uint64, checkLength bool) (*vmcommon.ESDTTransfer, error) {
+	if len(input.Arguments[index+2]) > core.MaxLenForESDTIssueMint && checkLength {
+		return nil, fmt.Errorf("%w: max length for a transfer value is %d", ErrInvalidArguments, core.MaxLenForESDTIssueMint)
+	}
+	transfer := &vmcommon.ESDTTransfer{
+		ESDTValue:      big.NewInt(0).SetBytes(input.Arguments[index+2]),
+		ESDTTokenName:  input.Arguments[index],
+		ESDTTokenType:  0,
+		ESDTTokenNonce: big.NewInt(0).SetBytes(input.Arguments[index+1]).Uint64(),
+	}
+	if transfer.ESDTTokenNonce > 0 {
+		transfer.ESDTTokenType = uint32(core.NonFungible)
+	}
+	return transfer, nil
+}
+
+type preparedESDTReceiverLeg struct {
+	transfer *vmcommon.ESDTTransfer
+	data     *esdt.ESDigitalToken
+}
+
+// parseESDTReceiverLeg owns the receiver's native full/compact metadata rules.
+// Its effective quantity is the decoded Value, not a second numeric parser.
+func (e *esdtNFTMultiTransfer) parseESDTReceiverLeg(input *vmcommon.ContractCallInput, index uint64) (*preparedESDTReceiverLeg, error) {
+	tokenID := input.Arguments[index]
+	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) && !bytes.Equal(e.baseTokenID, tokenID) && !vmcommon.ValidateToken(tokenID) {
+		return nil, ErrInvalidTokenID
+	}
+	nonce := big.NewInt(0).SetBytes(input.Arguments[index+1]).Uint64()
+	value := big.NewInt(0)
+	var data *esdt.ESDigitalToken
+	if nonce > 0 {
+		data = &esdt.ESDigitalToken{Value: big.NewInt(0)}
+		if len(input.Arguments[index+2]) > vmcommon.MaxLengthForValueToOptTransfer {
+			if err := e.marshaller.Unmarshal(data, input.Arguments[index+2]); err != nil {
+				return nil, fmt.Errorf("%w for token %s", err, string(tokenID))
+			}
+			if data.Value == nil {
+				return nil, ErrNilValue
+			}
+		} else {
+			data.Value = big.NewInt(0).SetBytes(input.Arguments[index+2])
+			data.Type = uint32(core.NonFungible)
+			if e.enableEpochsHandler.IsFlagEnabled(DynamicEsdtFlag) {
+				sysData, _ := e.esdtStorageHandler.GetMetaDataFromSystemAccount(append(e.keyPrefix, tokenID...), nonce)
+				if sysData != nil && sysData.Type != 0 {
+					data.Type, data.TokenMetaData, data.Reserved = sysData.Type, sysData.TokenMetaData, sysData.Reserved
+				}
+			}
+		}
+		value.Set(data.Value)
+	} else {
+		value.SetBytes(input.Arguments[index+2])
+	}
+	typ := uint32(core.Fungible)
+	if data != nil {
+		typ = data.Type
+	}
+	return &preparedESDTReceiverLeg{transfer: &vmcommon.ESDTTransfer{ESDTTokenName: tokenID, ESDTTokenNonce: nonce, ESDTTokenType: typ, ESDTValue: value}, data: data}, nil
 }

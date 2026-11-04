@@ -117,6 +117,14 @@ func (e *esdtNFTTransfer) ProcessBuiltinFunction(
 	acntSnd, acntDst vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, acntDst, vmInput, nil)
+}
+
+func (e *esdtNFTTransfer) processBuiltinFunction(
+	acntSnd, acntDst vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtTransferAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -129,7 +137,7 @@ func (e *esdtNFTTransfer) ProcessBuiltinFunction(
 	}
 
 	if bytes.Equal(vmInput.CallerAddr, vmInput.RecipientAddr) {
-		return e.processNFTTransferOnSenderShard(acntSnd, vmInput)
+		return e.processNFTTransferOnSenderShard(acntSnd, vmInput, admission)
 	}
 
 	// in cross shard NFT transfer the sender account must be nil
@@ -171,6 +179,12 @@ func (e *esdtNFTTransfer) ProcessBuiltinFunction(
 		}
 	}
 
+	if admission != nil {
+		if err = admission.check(vmInput, vmInput.RecipientAddr, core.MinLenArgumentsESDTNFTTransfer,
+			[]*vmcommon.ESDTTransfer{{ESDTTokenName: tickerID, ESDTTokenNonce: nonce, ESDTValue: esdtTransferData.Value, ESDTTokenType: esdtTransferData.Type}}, vmInput.CallerAddr); err != nil {
+			return nil, err
+		}
+	}
 	err = e.payableHandler.CheckPayable(vmInput, vmInput.RecipientAddr, core.MinLenArgumentsESDTNFTTransfer)
 	if err != nil {
 		return nil, err
@@ -230,6 +244,7 @@ func (e *esdtNFTTransfer) ProcessBuiltinFunction(
 func (e *esdtNFTTransfer) processNFTTransferOnSenderShard(
 	acntSnd vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
+	admission *esdtTransferAdmission,
 ) (*vmcommon.VMOutput, error) {
 	dstAddress := vmInput.Arguments[3]
 	if len(dstAddress) != len(vmInput.CallerAddr) {
@@ -272,6 +287,12 @@ func (e *esdtNFTTransfer) processNFTTransferOnSenderShard(
 	isCheckTransferFlagEnabled := e.enableEpochsHandler.IsFlagEnabled(CheckTransferFlag)
 	if isCheckTransferFlagEnabled && quantityToTransfer.Cmp(zero) <= 0 {
 		return nil, ErrInvalidNFTQuantity
+	}
+	if admission != nil {
+		if err = admission.check(vmInput, dstAddress, core.MinLenArgumentsESDTNFTTransfer,
+			[]*vmcommon.ESDTTransfer{{ESDTTokenName: tickerID, ESDTTokenNonce: nonce, ESDTValue: quantityToTransfer, ESDTTokenType: esdtData.Type}}, acntSnd.AddressBytes()); err != nil {
+			return nil, err
+		}
 	}
 	var userAccount vmcommon.UserAccountHandler
 	saveUserAcc := false

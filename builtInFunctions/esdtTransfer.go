@@ -85,6 +85,14 @@ func (e *esdtTransfer) ProcessBuiltinFunction(
 	acntSnd, acntDst vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, acntDst, vmInput, nil)
+}
+
+func (e *esdtTransfer) processBuiltinFunction(
+	acntSnd, acntDst vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtTransferAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -111,6 +119,12 @@ func (e *esdtTransfer) ProcessBuiltinFunction(
 	gasRemaining := computeGasRemainingIfNeeded(acntSnd, vmInput.GasProvided, e.funcGasCost, skipGasUse)
 	esdtTokenKey := append(e.keyPrefix, vmInput.Arguments[0]...)
 	tokenID := vmInput.Arguments[0]
+	if admission != nil {
+		if err = admission.check(vmInput, vmInput.RecipientAddr, core.MinLenArgumentsESDTTransfer,
+			[]*vmcommon.ESDTTransfer{{ESDTTokenName: tokenID, ESDTValue: value, ESDTTokenType: uint32(core.Fungible)}}, vmInput.CallerAddr); err != nil {
+			return nil, err
+		}
+	}
 
 	keyToCheck := esdtTokenKey
 	if e.enableEpochsHandler.IsFlagEnabled(CheckCorrectTokenIDForTransferRoleFlag) {

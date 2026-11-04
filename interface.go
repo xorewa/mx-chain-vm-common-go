@@ -389,6 +389,30 @@ type BuiltinFunction interface {
 	IsInterfaceNil() bool
 }
 
+// ESDTTransferAccountResolver binds operation-owned account views. For a gated
+// call, preparation views and all builtin dependencies must be non-creating and
+// error-observing until CheckTransfer admits the complete vector. The caller owns
+// journal rollback, serialization and output publication across the entire call.
+type ESDTTransferAccountResolver func(input *ContractCallInput, regulated bool) (UserAccountHandler, UserAccountHandler, error)
+
+// ESDTTransferGate classifies identifiers and checks the native effective vector.
+// Arguments are detached views; changing them cannot change the native effect.
+// Implementations must not reenter the builtin, update its configuration or
+// publish/commit state independently of the operation's native owner.
+type ESDTTransferGate interface {
+	Classify(function string, tokenIdentifiers [][]byte) (bool, error)
+	CheckTransfer(function string, source []byte, parsed *ParsedESDTTransfers, input *ContractCallInput) error
+	IsInterfaceNil() bool
+}
+
+// BuiltinFunctionWithESDTTransferGate is an optional transfer extension. Legacy
+// callers keep BuiltinFunction. A nil result on the ordinary path means that its
+// original lazy parser was used; it is not a second parsed authority.
+type BuiltinFunctionWithESDTTransferGate interface {
+	BuiltinFunction
+	ProcessBuiltinFunctionWithESDTTransferGate(input *ContractCallInput, resolveAccounts ESDTTransferAccountResolver, gate ESDTTransferGate) (*VMOutput, *ParsedESDTTransfers, error)
+}
+
 // BuiltInFunctionContainer defines the methods for the built-in protocol container
 type BuiltInFunctionContainer interface {
 	Get(key string) (BuiltinFunction, error)
