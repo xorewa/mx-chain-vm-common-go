@@ -77,6 +77,14 @@ func (e *esdtNFTAddQuantity) ProcessBuiltinFunction(
 	acntSnd, _ vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, nil, vmInput, nil)
+}
+
+func (e *esdtNFTAddQuantity) processBuiltinFunction(
+	acntSnd, _ vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtSupplyAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -109,6 +117,9 @@ func (e *esdtNFTAddQuantity) ProcessBuiltinFunction(
 	}
 
 	value := big.NewInt(0).SetBytes(vmInput.Arguments[2])
+	if err = admission.check(acntSnd, vmInput, nonce, 0, esdtData.Type, value); err != nil {
+		return nil, err
+	}
 	esdtData.Value.Add(esdtData.Value, value)
 
 	properties := vmcommon.NftSaveArgs{

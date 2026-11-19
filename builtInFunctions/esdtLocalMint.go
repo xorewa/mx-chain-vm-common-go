@@ -71,6 +71,14 @@ func (e *esdtLocalMint) ProcessBuiltinFunction(
 	acntSnd, _ vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, nil, vmInput, nil)
+}
+
+func (e *esdtLocalMint) processBuiltinFunction(
+	acntSnd, _ vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtSupplyAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -94,6 +102,9 @@ func (e *esdtLocalMint) ProcessBuiltinFunction(
 	}
 
 	value := big.NewInt(0).SetBytes(vmInput.Arguments[1])
+	if err = admission.check(acntSnd, vmInput, 0, 0, uint32(core.Fungible), value); err != nil {
+		return nil, err
+	}
 	esdtTokenKey := append(e.keyPrefix, tokenID...)
 	err = addToESDTBalance(acntSnd, esdtTokenKey, big.NewInt(0).Set(value), e.marshaller, e.globalSettingsHandler, vmInput.ReturnCallAfterError)
 	if err != nil {

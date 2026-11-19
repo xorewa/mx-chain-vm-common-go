@@ -104,6 +104,14 @@ func (e *esdtNFTCreate) ProcessBuiltinFunction(
 	acntSnd, _ vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, nil, vmInput, nil)
+}
+
+func (e *esdtNFTCreate) processBuiltinFunction(
+	acntSnd, _ vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtSupplyAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -200,6 +208,10 @@ func (e *esdtNFTCreate) ProcessBuiltinFunction(
 			Attributes: vmInput.Arguments[5],
 			URIs:       uris,
 		},
+	}
+
+	if err = admission.check(accountWithRoles, vmInput, nextNonce, nonce, esdtType, quantity); err != nil {
+		return nil, err
 	}
 
 	properties := vmcommon.NftSaveArgs{

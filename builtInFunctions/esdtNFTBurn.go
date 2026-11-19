@@ -68,6 +68,14 @@ func (e *esdtNFTBurn) ProcessBuiltinFunction(
 	acntSnd, _ vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, nil, vmInput, nil)
+}
+
+func (e *esdtNFTBurn) processBuiltinFunction(
+	acntSnd, _ vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtSupplyAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -83,7 +91,7 @@ func (e *esdtNFTBurn) ProcessBuiltinFunction(
 	}
 
 	esdtTokenKey := append(e.keyPrefix, vmInput.Arguments[0]...)
-	err = e.isAllowedToBurn(acntSnd, vmInput.Arguments[0])
+	err = e.isAllowedToBurn(acntSnd, vmInput.Arguments[0], admission != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -102,6 +110,9 @@ func (e *esdtNFTBurn) ProcessBuiltinFunction(
 		return nil, ErrInvalidNFTQuantity
 	}
 
+	if err = admission.check(acntSnd, vmInput, nonce, 0, esdtData.Type, quantityToBurn); err != nil {
+		return nil, err
+	}
 	esdtData.Value.Sub(esdtData.Value, quantityToBurn)
 
 	properties := vmcommon.NftSaveArgs{
@@ -129,10 +140,13 @@ func (e *esdtNFTBurn) ProcessBuiltinFunction(
 	return vmOutput, nil
 }
 
-func (e *esdtNFTBurn) isAllowedToBurn(acntSnd vmcommon.UserAccountHandler, tokenID []byte) error {
+func (e *esdtNFTBurn) isAllowedToBurn(acntSnd vmcommon.UserAccountHandler, tokenID []byte, regulated bool) error {
 	esdtTokenKey := append(e.keyPrefix, tokenID...)
 	isBurnForAll := e.globalSettingsHandler.IsBurnForAll(esdtTokenKey)
 	if isBurnForAll {
+		if regulated {
+			return ErrActionNotAllowed
+		}
 		return nil
 	}
 

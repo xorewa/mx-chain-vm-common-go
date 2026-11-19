@@ -72,6 +72,14 @@ func (e *esdtLocalBurn) ProcessBuiltinFunction(
 	acntSnd, _ vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
+	return e.processBuiltinFunction(acntSnd, nil, vmInput, nil)
+}
+
+func (e *esdtLocalBurn) processBuiltinFunction(
+	acntSnd, _ vmcommon.UserAccountHandler,
+	vmInput *vmcommon.ContractCallInput,
+	admission *esdtSupplyAdmission,
+) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
 
@@ -81,7 +89,7 @@ func (e *esdtLocalBurn) ProcessBuiltinFunction(
 	}
 
 	tokenID := vmInput.Arguments[0]
-	err = e.isAllowedToBurn(acntSnd, tokenID)
+	err = e.isAllowedToBurn(acntSnd, tokenID, admission != nil)
 	if err != nil {
 		return nil, err
 	}
@@ -93,6 +101,9 @@ func (e *esdtLocalBurn) ProcessBuiltinFunction(
 		}
 	}
 	value := big.NewInt(0).SetBytes(vmInput.Arguments[1])
+	if err = admission.check(acntSnd, vmInput, 0, 0, uint32(core.Fungible), value); err != nil {
+		return nil, err
+	}
 	esdtTokenKey := append(e.keyPrefix, tokenID...)
 	err = addToESDTBalance(acntSnd, esdtTokenKey, big.NewInt(0).Neg(value), e.marshaller, e.globalSettingsHandler, vmInput.ReturnCallAfterError)
 	if err != nil {
@@ -106,10 +117,13 @@ func (e *esdtLocalBurn) ProcessBuiltinFunction(
 	return vmOutput, nil
 }
 
-func (e *esdtLocalBurn) isAllowedToBurn(acntSnd vmcommon.UserAccountHandler, tokenID []byte) error {
+func (e *esdtLocalBurn) isAllowedToBurn(acntSnd vmcommon.UserAccountHandler, tokenID []byte, regulated bool) error {
 	esdtTokenKey := append(e.keyPrefix, tokenID...)
 	isBurnForAll := e.globalSettingsHandler.IsBurnForAll(esdtTokenKey)
 	if isBurnForAll {
+		if regulated {
+			return ErrActionNotAllowed
+		}
 		return nil
 	}
 
