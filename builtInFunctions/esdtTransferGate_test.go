@@ -260,6 +260,49 @@ func TestESDTTransferGateOrdinaryDifferential(t *testing.T) {
 	}
 }
 
+func TestESDTTransferGateOrdinaryReceiverCountBinding(t *testing.T) {
+	for _, modern := range []bool{false, true} {
+		t.Run(fmt.Sprintf("modern=%t", modern), func(t *testing.T) {
+			native := newSeamFixture(t, core.BuiltInFunctionMultiESDTNFTTransfer, "receiver", modern)
+			gated := newSeamFixture(t, core.BuiltInFunctionMultiESDTNFTTransfer, "receiver", modern)
+			want, err := native.builtin.ProcessBuiltinFunction(native.sender, native.receiver, native.input)
+			require.NoError(t, err)
+
+			flagReads := 0
+			active := gated.flags.IsFlagEnabledCalled
+			gated.flags.IsFlagEnabledCalled = func(flag core.EnableEpochFlag) bool {
+				if flag == FixCorrectSmallIntAndGasLimitsFlag {
+					flagReads++
+				}
+				return active(flag)
+			}
+			classifications, payableChecks := 0, 0
+			gate := &seamGate{classify: func(_ string, identifiers [][]byte) (bool, error) {
+				classifications++
+				require.Equal(t, 1, flagReads)
+				require.Equal(t, [][]byte{[]byte(seamFT), []byte(seamNFT), []byte(vmcommon.EGLDIdentifier)}, identifiers)
+				return false, nil
+			}}
+			builtin := gated.builtin.(*esdtNFTMultiTransfer)
+			require.NoError(t, builtin.SetPayableChecker(&mock.PayableHandlerStub{
+				CheckPayableCalled: func(_ *vmcommon.ContractCallInput, _ []byte, minArgs int) error {
+					payableChecks++
+					require.Equal(t, 1, flagReads, "execution must reuse the era flag for the count")
+					require.Equal(t, 10, minArgs, "one count field and three fields per leg")
+					return nil
+				},
+			}))
+
+			got, parsed, err := invokeSeam(t, gated.builtin, gated.input, gated.resolve, gate)
+			require.NoError(t, err)
+			require.Nil(t, parsed)
+			require.Equal(t, 1, classifications)
+			require.Equal(t, 1, payableChecks)
+			require.Equal(t, native.snapshot(t, want, nil), gated.snapshot(t, got, nil))
+		})
+	}
+}
+
 // The account owns its balance input after AddToBalance. The event owns its
 // own amount, regardless of whether native logging serializes now or later.
 func TestESDTTransferGateOrdinaryReceiverAmountOwnership(t *testing.T) {
@@ -736,15 +779,19 @@ func (s *seamMetadataStorage) GetMetaDataFromSystemAccount(_ []byte, _ uint64) (
 
 func TestESDTTransferGateCompactMetadataUnavailable(t *testing.T) {
 	unreadable := errors.New("synthetic metadata read error")
+	unexpectedCheck := errors.New("metadata preparation must precede admission")
 	cases := []struct {
-		name     string
-		metadata *esdt.ESDigitalToken
-		err      error
-		wantErr  error
+		name          string
+		dynamic       bool
+		metadata      *esdt.ESDigitalToken
+		err           error
+		wantErr       error
+		metadataReads int
 	}{
-		{name: "unreadable", err: unreadable, wantErr: unreadable},
-		{name: "missing", wantErr: errUnavailableESDTTransferMetadata},
-		{name: "untyped", metadata: &esdt.ESDigitalToken{}, wantErr: errUnavailableESDTTransferMetadata},
+		{name: "unreadable", dynamic: true, err: unreadable, wantErr: unreadable, metadataReads: 1},
+		{name: "missing", dynamic: true, wantErr: errUnavailableESDTTransferMetadata, metadataReads: 1},
+		{name: "untyped", dynamic: true, metadata: &esdt.ESDigitalToken{}, wantErr: errUnavailableESDTTransferMetadata, metadataReads: 1},
+		{name: "dynamic_disabled", wantErr: errUnavailableESDTTransferMetadata},
 	}
 
 	for _, function := range []string{core.BuiltInFunctionESDTNFTTransfer, core.BuiltInFunctionMultiESDTNFTTransfer} {
@@ -754,7 +801,10 @@ func TestESDTTransferGateCompactMetadataUnavailable(t *testing.T) {
 					fixture := newSeamFixture(t, function, "receiver", true)
 					active := fixture.flags.IsFlagEnabledCalled
 					fixture.flags.IsFlagEnabledCalled = func(flag core.EnableEpochFlag) bool {
-						return flag == DynamicEsdtFlag || active(flag)
+						if flag == DynamicEsdtFlag {
+							return testCase.dynamic
+						}
+						return active(flag)
 					}
 					storage := &seamMetadataStorage{ESDTNFTStorageHandler: fixture.store, metadata: testCase.metadata, err: testCase.err}
 					switch builtin := fixture.builtin.(type) {
@@ -770,18 +820,61 @@ func TestESDTTransferGateCompactMetadataUnavailable(t *testing.T) {
 					checks := 0
 					gate := &seamGate{regulated: true, check: func(string, []byte, *vmcommon.ParsedESDTTransfers, *vmcommon.ContractCallInput) error {
 						checks++
-						return nil
+						return unexpectedCheck
 					}}
 
 					output, parsed, err := invokeSeam(t, fixture.builtin, fixture.input, fixture.resolve, gate)
 					require.ErrorIs(t, err, testCase.wantErr)
 					require.Nil(t, output)
 					require.Nil(t, parsed)
-					require.Equal(t, 1, storage.reads)
+					require.Equal(t, testCase.metadataReads, storage.reads)
 					require.Zero(t, checks)
 					require.Zero(t, fixture.writes)
 				})
 			}
+		})
+	}
+}
+
+func TestESDTTransferGateSenderAccountUnavailable(t *testing.T) {
+	unexpectedRead := errors.New("sender account is required before a token read")
+	for _, function := range []string{core.BuiltInFunctionESDTNFTTransfer, core.BuiltInFunctionMultiESDTNFTTransfer} {
+		t.Run(function, func(t *testing.T) {
+			f := newSeamFixture(t, function, "source", true)
+			reads := 0
+			storage := &mock.ESDTNFTStorageHandlerStub{
+				GetESDTNFTTokenOnSenderCalled: func(vmcommon.UserAccountHandler, []byte, uint64) (*esdt.ESDigitalToken, error) {
+					reads++
+					return nil, unexpectedRead
+				},
+			}
+			switch builtin := f.builtin.(type) {
+			case *esdtNFTTransfer:
+				builtin.esdtStorageHandler = storage
+			case *esdtNFTMultiTransfer:
+				builtin.esdtStorageHandler = storage
+			default:
+				t.Fatalf("unexpected builtin %T", builtin)
+			}
+			resolutions := 0
+			resolve := func(_ *vmcommon.ContractCallInput, regulated bool) (vmcommon.UserAccountHandler, vmcommon.UserAccountHandler, error) {
+				require.True(t, regulated)
+				resolutions++
+				return nil, nil, nil
+			}
+			gate := &seamGate{regulated: true, check: func(string, []byte, *vmcommon.ParsedESDTTransfers, *vmcommon.ContractCallInput) error {
+				t.Fatal("admission requires an available sender account")
+				return nil
+			}}
+
+			output, parsed, err := invokeSeam(t, f.builtin, f.input, resolve, gate)
+			require.ErrorIs(t, err, ErrNilUserAccount)
+			require.Equal(t, 1, resolutions)
+			require.Zero(t, reads)
+			require.Zero(t, f.writes)
+			require.Empty(t, f.trace)
+			require.Nil(t, output)
+			require.Nil(t, parsed)
 		})
 	}
 }
