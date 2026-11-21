@@ -174,6 +174,8 @@ func (e *esdtNFTTransfer) processBuiltinFunction(
 			if err != nil {
 				return nil, err
 			}
+		} else if admission != nil {
+			return nil, errUnavailableESDTTransferMetadata
 		}
 	}
 
@@ -266,6 +268,9 @@ func (e *esdtNFTTransfer) processNFTTransferOnSenderShard(
 	}
 	esdtTokenKey := append(e.keyPrefix, tickerID...)
 	nonce := big.NewInt(0).SetBytes(vmInput.Arguments[1]).Uint64()
+	if admission != nil && check.IfNil(acntSnd) {
+		return nil, ErrNilUserAccount
+	}
 	esdtData, err := e.esdtStorageHandler.GetESDTNFTTokenOnSender(acntSnd, esdtTokenKey, nonce)
 	if err != nil {
 		return nil, err

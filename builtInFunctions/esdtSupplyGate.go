@@ -49,7 +49,7 @@ func executeWithDRWASupplyGate(function string, input *vmcommon.ContractCallInpu
 	if input == nil {
 		return nil, ErrNilVmInput
 	}
-	// Capture the regulated working view before invoking any foreign callback.
+	// Bind classification and execution to the same call before invoking callbacks.
 	owned := cloneESDTTransferInput(input)
 	var identifier []byte
 	if len(owned.Arguments) != 0 {
@@ -59,21 +59,19 @@ func executeWithDRWASupplyGate(function string, input *vmcommon.ContractCallInpu
 	if err != nil {
 		return nil, err
 	}
-	working := input
 	var admission *esdtSupplyAdmission
 	if regulated {
 		// The global/System-SC burn path is never a second regulated supply route.
 		if function == core.BuiltInFunctionESDTBurn || owned.Function != function {
 			return nil, ErrActionNotAllowed
 		}
-		working = owned
 		admission = &esdtSupplyAdmission{function: function, gate: gate}
 	}
-	sender, receiver, err := resolve(cloneESDTTransferInput(working), regulated)
+	sender, receiver, err := resolve(cloneESDTTransferInput(owned), regulated)
 	if err != nil {
 		return nil, err
 	}
-	output, err := execute(sender, receiver, working, admission)
+	output, err := execute(sender, receiver, owned, admission)
 	if admission != nil {
 		if err != nil {
 			return nil, err

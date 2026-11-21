@@ -162,6 +162,18 @@ func (e *esdtNFTMultiTransfer) multiTransferIdentifiers(input *vmcommon.Contract
 		return nil, nil
 	}
 	if count > uint64((len(input.Arguments)-first)/int(argumentsPerTransfer)) {
+		// Preserve the earlier native checks that do not require resolved
+		// accounts. An incomplete vector cannot be classified or resolved.
+		if err = checkBasicESDTArguments(input); err != nil {
+			return nil, err
+		}
+		if first == 2 {
+			if err = e.checkMultiTransferSenderDestination(input.CallerAddr, input.Arguments[0]); err != nil {
+				return nil, err
+			}
+		} else if vmcommon.IsSystemAccountAddress(input.RecipientAddr) {
+			return nil, ErrInvalidRcvAddr
+		}
 		return nil, fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
 	}
 
@@ -247,7 +259,8 @@ func (e *esdtNFTMultiTransfer) processBuiltinFunction(
 		if nonce > 0 {
 			err = e.addNFTToDestination(vmInput.CallerAddr, vmInput.RecipientAddr, acntDst, leg.data, esdtTokenKey, nonce, vmInput.ReturnCallAfterError)
 		} else if bytes.Equal(e.baseTokenID, tokenID) {
-			err = acntDst.AddToBalance(value)
+			// The account may consume its input. Retain the native event amount.
+			err = acntDst.AddToBalance(new(big.Int).Set(value))
 		} else {
 			err = addToESDTBalance(acntDst, esdtTokenKey, value, e.marshaller, e.globalSettingsHandler, vmInput.ReturnCallAfterError)
 		}
@@ -316,15 +329,8 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 	fixTransferCount *bool,
 ) (*vmcommon.VMOutput, error) {
 	dstAddress := vmInput.Arguments[0]
-	if len(dstAddress) != len(vmInput.CallerAddr) {
-		return nil, fmt.Errorf("%w, not a valid destination address", ErrInvalidArguments)
-	}
-	if bytes.Equal(dstAddress, vmInput.CallerAddr) {
-		return nil, fmt.Errorf("%w, can not transfer to self", ErrInvalidArguments)
-	}
-	isTransferToMeta := e.shardCoordinator.ComputeId(dstAddress) == core.MetachainShardId
-	if isTransferToMeta || vmcommon.IsSystemAccountAddress(dstAddress) {
-		return nil, ErrInvalidRcvAddr
+	if err := e.checkMultiTransferSenderDestination(vmInput.CallerAddr, dstAddress); err != nil {
+		return nil, err
 	}
 	numOfTransfers, minNumOfArguments, shapeErr := e.multiTransferArguments(vmInput.Arguments, 2, fixTransferCount)
 	if shapeErr != nil {
@@ -339,6 +345,9 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 
 	var prepared []*vmcommon.ESDTTransfer
 	if admission != nil {
+		if check.IfNil(acntSnd) {
+			return nil, ErrNilUserAccount
+		}
 		prepared = make([]*vmcommon.ESDTTransfer, numOfTransfers)
 		for i := uint64(0); i < numOfTransfers; i++ {
 			var parseErr error
@@ -458,6 +467,19 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 	}
 
 	return vmOutput, nil
+}
+
+func (e *esdtNFTMultiTransfer) checkMultiTransferSenderDestination(caller, destination []byte) error {
+	if len(destination) != len(caller) {
+		return fmt.Errorf("%w, not a valid destination address", ErrInvalidArguments)
+	}
+	if bytes.Equal(destination, caller) {
+		return fmt.Errorf("%w, can not transfer to self", ErrInvalidArguments)
+	}
+	if e.shardCoordinator.ComputeId(destination) == core.MetachainShardId || vmcommon.IsSystemAccountAddress(destination) {
+		return ErrInvalidRcvAddr
+	}
+	return nil
 }
 
 func (e *esdtNFTMultiTransfer) transferBaseToken(
@@ -758,6 +780,8 @@ func (e *esdtNFTMultiTransfer) parseESDTReceiverLeg(input *vmcommon.ContractCall
 				if err != nil {
 					return nil, err
 				}
+			} else if requireMetadata {
+				return nil, errUnavailableESDTTransferMetadata
 			}
 		}
 		value.Set(data.Value)
