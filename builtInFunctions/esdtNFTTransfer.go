@@ -170,11 +170,9 @@ func (e *esdtNFTTransfer) processBuiltinFunction(
 		esdtTransferData.Value = big.NewInt(0).Set(value)
 		esdtTransferData.Type = uint32(core.NonFungible)
 		if e.enableEpochsHandler.IsFlagEnabled(DynamicEsdtFlag) {
-			sysData, _ := e.esdtStorageHandler.GetMetaDataFromSystemAccount(esdtTokenKey, nonce)
-			if sysData != nil && sysData.Type != 0 {
-				esdtTransferData.Type = sysData.Type
-				esdtTransferData.TokenMetaData = sysData.TokenMetaData
-				esdtTransferData.Reserved = sysData.Reserved
+			err = loadESDTTransferMetadata(e.esdtStorageHandler, esdtTokenKey, nonce, esdtTransferData, admission != nil)
+			if err != nil {
+				return nil, err
 			}
 		}
 	}

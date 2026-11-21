@@ -7,10 +7,15 @@ import (
 
 	"github.com/multiversx/mx-chain-core-go/core"
 	"github.com/multiversx/mx-chain-core-go/core/check"
+	"github.com/multiversx/mx-chain-core-go/data/esdt"
 	vmcommon "github.com/multiversx/mx-chain-vm-common-go"
 )
 
-var errInvalidESDTTransferGate = errors.New("invalid ESDT transfer gate or account resolver")
+var (
+	errInvalidESDTTransferGate         = errors.New("invalid ESDT transfer gate or account resolver")
+	errUncheckedESDTTransfer           = errors.New("regulated ESDT transfer completed without admission")
+	errUnavailableESDTTransferMetadata = errors.New("ESDT transfer metadata unavailable")
+)
 
 // esdtTransferAdmission is operation-local and never retained on a builtin.
 // The native caller owns all account/dependency bindings and rollback.
@@ -33,46 +38,44 @@ func (a *esdtTransferAdmission) check(input *vmcommon.ContractCallInput, destina
 	return nil
 }
 
-// transferIdentifiers extracts only the native identifier slots for registry
-// classification, never a second effect parse. Incomplete structural prefixes
-// go through the old validation/error path, which rejects before a token effect.
-func transferIdentifiers(function string, input *vmcommon.ContractCallInput) [][]byte {
-	if input == nil {
-		return nil
+// singleTransferIdentifiers copies only the native identifier slot.
+func singleTransferIdentifiers(input *vmcommon.ContractCallInput) ([][]byte, error) {
+	if input == nil || len(input.Arguments) == 0 {
+		return nil, nil
 	}
-	args := input.Arguments
-	if function != core.BuiltInFunctionMultiESDTNFTTransfer {
-		if len(args) == 0 {
-			return nil
+	return [][]byte{bytes.Clone(input.Arguments[0])}, nil
+}
+
+func loadESDTTransferMetadata(storage vmcommon.ESDTNFTStorageHandler, key []byte, nonce uint64, data *esdt.ESDigitalToken, requireMetadata bool) error {
+	metadata, err := storage.GetMetaDataFromSystemAccount(key, nonce)
+	if requireMetadata {
+		if err != nil {
+			return err
 		}
-		return [][]byte{bytes.Clone(args[0])}
+		if metadata == nil || metadata.Type == 0 {
+			return errUnavailableESDTTransferMetadata
+		}
 	}
-	countIndex, start := 0, 1
-	if bytes.Equal(input.CallerAddr, input.RecipientAddr) {
-		countIndex, start = 1, 2
+	if metadata != nil && metadata.Type != 0 {
+		data.Type = metadata.Type
+		data.TokenMetaData = metadata.TokenMetaData
+		data.Reserved = metadata.Reserved
 	}
-	if len(args) <= countIndex {
-		return nil
-	}
-	count := new(big.Int).SetBytes(args[countIndex])
-	// Bound inspection by actual argument bytes, before conversion/allocation.
-	if !count.IsUint64() || count.Uint64() > uint64((len(args)-start)/3) {
-		return nil
-	}
-	ids := make([][]byte, int(count.Uint64()))
-	for i := range ids {
-		ids[i] = bytes.Clone(args[start+i*3])
-	}
-	return ids
+	return nil
 }
 
 func executeWithESDTTransferGate(function string, input *vmcommon.ContractCallInput, resolve vmcommon.ESDTTransferAccountResolver, gate vmcommon.ESDTTransferGate,
+	identify func(*vmcommon.ContractCallInput) ([][]byte, error),
 	execute func(vmcommon.UserAccountHandler, vmcommon.UserAccountHandler, *vmcommon.ContractCallInput, *esdtTransferAdmission) (*vmcommon.VMOutput, error),
 ) (*vmcommon.VMOutput, *vmcommon.ParsedESDTTransfers, error) {
 	if resolve == nil || check.IfNil(gate) {
 		return nil, nil, errInvalidESDTTransferGate
 	}
-	regulated, err := gate.Classify(function, transferIdentifiers(function, input))
+	identifiers, err := identify(input)
+	if err != nil {
+		return nil, nil, err
+	}
+	regulated, err := gate.Classify(function, identifiers)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -90,22 +93,34 @@ func executeWithESDTTransferGate(function string, input *vmcommon.ContractCallIn
 	if admission == nil {
 		return output, nil, err
 	}
+	if err == nil && admission.parsed == nil {
+		return nil, nil, errUncheckedESDTTransfer
+	}
 	return output, cloneParsedESDTTransfers(admission.parsed), err
 }
 
 // ProcessBuiltinFunctionWithESDTTransferGate exposes this builtin's native parse.
 func (e *esdtTransfer) ProcessBuiltinFunctionWithESDTTransferGate(input *vmcommon.ContractCallInput, resolve vmcommon.ESDTTransferAccountResolver, gate vmcommon.ESDTTransferGate) (*vmcommon.VMOutput, *vmcommon.ParsedESDTTransfers, error) {
-	return executeWithESDTTransferGate(core.BuiltInFunctionESDTTransfer, input, resolve, gate, e.processBuiltinFunction)
+	return executeWithESDTTransferGate(core.BuiltInFunctionESDTTransfer, input, resolve, gate, singleTransferIdentifiers, e.processBuiltinFunction)
 }
 
 // ProcessBuiltinFunctionWithESDTTransferGate exposes this builtin's native parse.
 func (e *esdtNFTTransfer) ProcessBuiltinFunctionWithESDTTransferGate(input *vmcommon.ContractCallInput, resolve vmcommon.ESDTTransferAccountResolver, gate vmcommon.ESDTTransferGate) (*vmcommon.VMOutput, *vmcommon.ParsedESDTTransfers, error) {
-	return executeWithESDTTransferGate(core.BuiltInFunctionESDTNFTTransfer, input, resolve, gate, e.processBuiltinFunction)
+	return executeWithESDTTransferGate(core.BuiltInFunctionESDTNFTTransfer, input, resolve, gate, singleTransferIdentifiers, e.processBuiltinFunction)
 }
 
 // ProcessBuiltinFunctionWithESDTTransferGate exposes the complete native vector.
 func (e *esdtNFTMultiTransfer) ProcessBuiltinFunctionWithESDTTransferGate(input *vmcommon.ContractCallInput, resolve vmcommon.ESDTTransferAccountResolver, gate vmcommon.ESDTTransferGate) (*vmcommon.VMOutput, *vmcommon.ParsedESDTTransfers, error) {
-	return executeWithESDTTransferGate(core.BuiltInFunctionMultiESDTNFTTransfer, input, resolve, gate, e.processBuiltinFunction)
+	// Use the same evaluated count policy for classification and native execution.
+	var fixTransferCount bool
+	identify := func(input *vmcommon.ContractCallInput) ([][]byte, error) {
+		fixTransferCount = e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag)
+		return e.multiTransferIdentifiers(input, &fixTransferCount)
+	}
+	execute := func(sender, receiver vmcommon.UserAccountHandler, input *vmcommon.ContractCallInput, admission *esdtTransferAdmission) (*vmcommon.VMOutput, error) {
+		return e.processBuiltinFunction(sender, receiver, input, admission, &fixTransferCount)
+	}
+	return executeWithESDTTransferGate(core.BuiltInFunctionMultiESDTNFTTransfer, input, resolve, gate, identify, execute)
 }
 
 func cloneESDTTransferInput(input *vmcommon.ContractCallInput) *vmcommon.ContractCallInput {

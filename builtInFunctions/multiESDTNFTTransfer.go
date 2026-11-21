@@ -122,13 +122,61 @@ func (e *esdtNFTMultiTransfer) ProcessBuiltinFunction(
 	acntSnd, acntDst vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 ) (*vmcommon.VMOutput, error) {
-	return e.processBuiltinFunction(acntSnd, acntDst, vmInput, nil)
+	return e.processBuiltinFunction(acntSnd, acntDst, vmInput, nil, nil)
+}
+
+// multiTransferArguments owns the native count and argument-prefix rules for both forms.
+func (e *esdtNFTMultiTransfer) multiTransferArguments(args [][]byte, first int, fixTransferCount *bool) (uint64, uint64, error) {
+	var enforceRange bool
+	if fixTransferCount == nil {
+		enforceRange = e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag)
+	} else {
+		enforceRange = *fixTransferCount
+	}
+	encodedCount := new(big.Int).SetBytes(args[first-1])
+	count := encodedCount.Uint64()
+	if enforceRange && (!encodedCount.IsUint64() || count > uint64(len(args))/argumentsPerTransfer) {
+		return 0, 0, fmt.Errorf("%w, invalid number of transfers", ErrInvalidArguments)
+	}
+	if count == 0 {
+		return 0, 0, fmt.Errorf("%w, 0 tokens to transfer", ErrInvalidArguments)
+	}
+	minimum := count*argumentsPerTransfer + uint64(first)
+	if uint64(len(args)) < minimum {
+		return 0, 0, fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
+	}
+	return count, minimum, nil
+}
+
+func (e *esdtNFTMultiTransfer) multiTransferIdentifiers(input *vmcommon.ContractCallInput, fixTransferCount *bool) ([][]byte, error) {
+	if input == nil || len(input.Arguments) < 4 {
+		return nil, nil
+	}
+	first := 1
+	if bytes.Equal(input.CallerAddr, input.RecipientAddr) {
+		first = 2
+	}
+	count, _, err := e.multiTransferArguments(input.Arguments, first, fixTransferCount)
+	if err != nil {
+		// Execution still owns the native validation and its error ordering.
+		return nil, nil
+	}
+	if count > uint64((len(input.Arguments)-first)/int(argumentsPerTransfer)) {
+		return nil, fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
+	}
+
+	identifiers := make([][]byte, int(count))
+	for i := range identifiers {
+		identifiers[i] = bytes.Clone(input.Arguments[first+i*int(argumentsPerTransfer)])
+	}
+	return identifiers, nil
 }
 
 func (e *esdtNFTMultiTransfer) processBuiltinFunction(
 	acntSnd, acntDst vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 	admission *esdtTransferAdmission,
+	fixTransferCount *bool,
 ) (*vmcommon.VMOutput, error) {
 	e.mutExecution.RLock()
 	defer e.mutExecution.RUnlock()
@@ -142,7 +190,7 @@ func (e *esdtNFTMultiTransfer) processBuiltinFunction(
 	}
 
 	if bytes.Equal(vmInput.CallerAddr, vmInput.RecipientAddr) {
-		return e.processESDTNFTMultiTransferOnSenderShard(acntSnd, vmInput, admission)
+		return e.processESDTNFTMultiTransferOnSenderShard(acntSnd, vmInput, admission, fixTransferCount)
 	}
 
 	// in cross shard NFT transfer the sender account must be nil
@@ -153,20 +201,9 @@ func (e *esdtNFTMultiTransfer) processBuiltinFunction(
 		return nil, ErrInvalidRcvAddr
 	}
 
-	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) {
-		numOfTransfersBig := big.NewInt(0).SetBytes(vmInput.Arguments[0])
-		maxPossibleTransfers := uint64(len(vmInput.Arguments)) / argumentsPerTransfer
-		if !numOfTransfersBig.IsUint64() || numOfTransfersBig.Uint64() > maxPossibleTransfers {
-			return nil, fmt.Errorf("%w, invalid number of transfers", ErrInvalidArguments)
-		}
-	}
-	numOfTransfers := big.NewInt(0).SetBytes(vmInput.Arguments[0]).Uint64()
-	if numOfTransfers == 0 {
-		return nil, fmt.Errorf("%w, 0 tokens to transfer", ErrInvalidArguments)
-	}
-	minNumOfArguments := numOfTransfers*argumentsPerTransfer + 1
-	if uint64(len(vmInput.Arguments)) < minNumOfArguments {
-		return nil, fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
+	numOfTransfers, minNumOfArguments, shapeErr := e.multiTransferArguments(vmInput.Arguments, 1, fixTransferCount)
+	if shapeErr != nil {
+		return nil, shapeErr
 	}
 
 	vmOutput := &vmcommon.VMOutput{GasRemaining: vmInput.GasProvided}
@@ -178,7 +215,7 @@ func (e *esdtNFTMultiTransfer) processBuiltinFunction(
 		prepared = make([]*preparedESDTReceiverLeg, numOfTransfers)
 		transfers := make([]*vmcommon.ESDTTransfer, numOfTransfers)
 		for i := uint64(0); i < numOfTransfers; i++ {
-			prepared[i], err = e.parseESDTReceiverLeg(vmInput, startIndex+i*argumentsPerTransfer)
+			prepared[i], err = e.parseESDTReceiverLeg(vmInput, startIndex+i*argumentsPerTransfer, true)
 			if err != nil {
 				return nil, err
 			}
@@ -200,7 +237,7 @@ func (e *esdtNFTMultiTransfer) processBuiltinFunction(
 		if prepared != nil {
 			leg = prepared[i]
 		} else {
-			leg, err = e.parseESDTReceiverLeg(vmInput, tokenStartIndex)
+			leg, err = e.parseESDTReceiverLeg(vmInput, tokenStartIndex, false)
 			if err != nil {
 				return nil, err
 			}
@@ -276,6 +313,7 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 	acntSnd vmcommon.UserAccountHandler,
 	vmInput *vmcommon.ContractCallInput,
 	admission *esdtTransferAdmission,
+	fixTransferCount *bool,
 ) (*vmcommon.VMOutput, error) {
 	dstAddress := vmInput.Arguments[0]
 	if len(dstAddress) != len(vmInput.CallerAddr) {
@@ -288,20 +326,9 @@ func (e *esdtNFTMultiTransfer) processESDTNFTMultiTransferOnSenderShard(
 	if isTransferToMeta || vmcommon.IsSystemAccountAddress(dstAddress) {
 		return nil, ErrInvalidRcvAddr
 	}
-	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) {
-		numOfTransfersBig := big.NewInt(0).SetBytes(vmInput.Arguments[1])
-		maxPossibleTransfers := uint64(len(vmInput.Arguments)) / argumentsPerTransfer
-		if !numOfTransfersBig.IsUint64() || numOfTransfersBig.Uint64() > maxPossibleTransfers {
-			return nil, fmt.Errorf("%w, invalid number of transfers", ErrInvalidArguments)
-		}
-	}
-	numOfTransfers := big.NewInt(0).SetBytes(vmInput.Arguments[1]).Uint64()
-	if numOfTransfers == 0 {
-		return nil, fmt.Errorf("%w, 0 tokens to transfer", ErrInvalidArguments)
-	}
-	minNumOfArguments := numOfTransfers*argumentsPerTransfer + 2
-	if uint64(len(vmInput.Arguments)) < minNumOfArguments {
-		return nil, fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
+	numOfTransfers, minNumOfArguments, shapeErr := e.multiTransferArguments(vmInput.Arguments, 2, fixTransferCount)
+	if shapeErr != nil {
+		return nil, shapeErr
 	}
 
 	skipGasUse := noGasUseIfReturnCallAfterErrorWithFlag(e.enableEpochsHandler, vmInput)
@@ -706,7 +733,7 @@ type preparedESDTReceiverLeg struct {
 
 // parseESDTReceiverLeg owns the receiver's native full/compact metadata rules.
 // Its effective quantity is the decoded Value, not a second numeric parser.
-func (e *esdtNFTMultiTransfer) parseESDTReceiverLeg(input *vmcommon.ContractCallInput, index uint64) (*preparedESDTReceiverLeg, error) {
+func (e *esdtNFTMultiTransfer) parseESDTReceiverLeg(input *vmcommon.ContractCallInput, index uint64, requireMetadata bool) (*preparedESDTReceiverLeg, error) {
 	tokenID := input.Arguments[index]
 	if e.enableEpochsHandler.IsFlagEnabled(FixCorrectSmallIntAndGasLimitsFlag) && !bytes.Equal(e.baseTokenID, tokenID) && !vmcommon.ValidateToken(tokenID) {
 		return nil, ErrInvalidTokenID
@@ -727,9 +754,9 @@ func (e *esdtNFTMultiTransfer) parseESDTReceiverLeg(input *vmcommon.ContractCall
 			data.Value = big.NewInt(0).SetBytes(input.Arguments[index+2])
 			data.Type = uint32(core.NonFungible)
 			if e.enableEpochsHandler.IsFlagEnabled(DynamicEsdtFlag) {
-				sysData, _ := e.esdtStorageHandler.GetMetaDataFromSystemAccount(append(e.keyPrefix, tokenID...), nonce)
-				if sysData != nil && sysData.Type != 0 {
-					data.Type, data.TokenMetaData, data.Reserved = sysData.Type, sysData.TokenMetaData, sysData.Reserved
+				err := loadESDTTransferMetadata(e.esdtStorageHandler, append(e.keyPrefix, tokenID...), nonce, data, requireMetadata)
+				if err != nil {
+					return nil, err
 				}
 			}
 		}
