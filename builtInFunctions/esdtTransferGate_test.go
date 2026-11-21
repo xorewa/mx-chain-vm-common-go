@@ -544,6 +544,15 @@ func TestESDTTransferGateMalformedIdentifierPrefixPreservesNativeError(t *testin
 	}
 }
 
+func TestESDTTransferGateIncompleteReceiverIdentifierBounds(t *testing.T) {
+	// Exercise the post-parse receiver check using only the count and the
+	// number of available argument slots after the receiver count field.
+	require.NoError(t, checkMultiTransferIdentifierBounds(1, 3))
+	err := checkMultiTransferIdentifierBounds(2, 5)
+	require.ErrorIs(t, err, ErrInvalidArguments)
+	require.EqualError(t, err, "invalid arguments to process built-in function, invalid number of arguments")
+}
+
 func TestESDTTransferGateConcurrentCallsKeepOperationViewsSeparate(t *testing.T) {
 	common := newSeamFixture(t, core.BuiltInFunctionESDTTransfer, "receiver", true)
 	var wait sync.WaitGroup

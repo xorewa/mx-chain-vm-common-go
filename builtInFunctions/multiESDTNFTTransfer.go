@@ -161,7 +161,7 @@ func (e *esdtNFTMultiTransfer) multiTransferIdentifiers(input *vmcommon.Contract
 		// Execution still owns the native validation and its error ordering.
 		return nil, nil
 	}
-	if count > uint64((len(input.Arguments)-first)/int(argumentsPerTransfer)) {
+	if boundsErr := checkMultiTransferIdentifierBounds(count, len(input.Arguments)-first); boundsErr != nil {
 		// Preserve the earlier native checks that do not require resolved
 		// accounts. An incomplete vector cannot be classified or resolved.
 		if err = checkBasicESDTArguments(input); err != nil {
@@ -174,7 +174,7 @@ func (e *esdtNFTMultiTransfer) multiTransferIdentifiers(input *vmcommon.Contract
 		} else if vmcommon.IsSystemAccountAddress(input.RecipientAddr) {
 			return nil, ErrInvalidRcvAddr
 		}
-		return nil, fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
+		return nil, boundsErr
 	}
 
 	identifiers := make([][]byte, int(count))
@@ -182,6 +182,15 @@ func (e *esdtNFTMultiTransfer) multiTransferIdentifiers(input *vmcommon.Contract
 		identifiers[i] = bytes.Clone(input.Arguments[first+i*int(argumentsPerTransfer)])
 	}
 	return identifiers, nil
+}
+
+// checkMultiTransferIdentifierBounds checks the available slots before the
+// optional entry allocates or indexes the parsed count.
+func checkMultiTransferIdentifierBounds(count uint64, availableArguments int) error {
+	if count > uint64(availableArguments/int(argumentsPerTransfer)) {
+		return fmt.Errorf("%w, invalid number of arguments", ErrInvalidArguments)
+	}
+	return nil
 }
 
 func (e *esdtNFTMultiTransfer) processBuiltinFunction(
