@@ -71,7 +71,9 @@ func executeWithESDTTransferGate(function string, input *vmcommon.ContractCallIn
 	if resolve == nil || check.IfNil(gate) {
 		return nil, nil, errInvalidESDTTransferGate
 	}
-	identifiers, err := identify(input)
+	// Classification and native execution share this input. Callbacks see only detached views.
+	working := cloneESDTTransferInput(input)
+	identifiers, err := identify(working)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -79,10 +81,8 @@ func executeWithESDTTransferGate(function string, input *vmcommon.ContractCallIn
 	if err != nil {
 		return nil, nil, err
 	}
-	working := input
 	var admission *esdtTransferAdmission
 	if regulated {
-		working = cloneESDTTransferInput(input)
 		admission = &esdtTransferAdmission{function: function, gate: gate}
 	}
 	sender, receiver, err := resolve(cloneESDTTransferInput(working), regulated)

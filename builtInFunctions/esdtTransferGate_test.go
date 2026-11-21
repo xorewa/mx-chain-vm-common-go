@@ -622,3 +622,107 @@ func TestESDTTransferGateNativeSnapshot(t *testing.T) {
 		}
 	}
 }
+
+func TestESDTTransferGateBindsInputBeforeCallbacks(t *testing.T) {
+	fixture := newSeamFixture(t, core.BuiltInFunctionESDTTransfer, "same", true)
+	input := fixture.input
+	expected := cloneESDTTransferInput(input)
+	var validated *vmcommon.ContractCallInput
+	gate := &seamGate{classify: func(_ string, identifiers [][]byte) (bool, error) {
+		require.NotNil(t, validated)
+		require.Equal(t, [][]byte{expected.Arguments[0]}, identifiers)
+		return false, nil
+	}}
+
+	output, parsed, err := executeWithESDTTransferGate(input.Function, input,
+		func(view *vmcommon.ContractCallInput, regulated bool) (vmcommon.UserAccountHandler, vmcommon.UserAccountHandler, error) {
+			require.False(t, regulated)
+			require.NotSame(t, validated, view)
+			require.Equal(t, expected, view)
+			return fixture.sender, fixture.receiver, nil
+		}, gate,
+		func(working *vmcommon.ContractCallInput) ([][]byte, error) {
+			require.NotSame(t, input, working, "validation must start on an owned input")
+			require.Equal(t, expected, working)
+			require.NotSame(t, &input.Arguments[0][0], &working.Arguments[0][0])
+			validated = working
+			return singleTransferIdentifiers(working)
+		},
+		func(sender, receiver vmcommon.UserAccountHandler, working *vmcommon.ContractCallInput, admission *esdtTransferAdmission) (*vmcommon.VMOutput, error) {
+			require.Same(t, validated, working)
+			require.Equal(t, expected, working)
+			require.True(t, sender == fixture.sender)
+			require.Same(t, fixture.receiver, receiver)
+			require.Nil(t, admission)
+			return &vmcommon.VMOutput{ReturnCode: vmcommon.Ok}, nil
+		},
+	)
+	require.NoError(t, err)
+	require.Equal(t, vmcommon.Ok, output.ReturnCode)
+	require.Nil(t, parsed)
+	require.Equal(t, expected, input)
+}
+
+type seamMetadataStorage struct {
+	vmcommon.ESDTNFTStorageHandler
+	metadata *esdt.ESDigitalToken
+	err      error
+	reads    int
+}
+
+func (s *seamMetadataStorage) GetMetaDataFromSystemAccount(_ []byte, _ uint64) (*esdt.ESDigitalToken, error) {
+	s.reads++
+	return s.metadata, s.err
+}
+
+func TestESDTTransferGateCompactMetadataUnavailable(t *testing.T) {
+	unreadable := errors.New("synthetic metadata read error")
+	cases := []struct {
+		name     string
+		metadata *esdt.ESDigitalToken
+		err      error
+		wantErr  error
+	}{
+		{name: "unreadable", err: unreadable, wantErr: unreadable},
+		{name: "missing", wantErr: errUnavailableESDTTransferMetadata},
+		{name: "untyped", metadata: &esdt.ESDigitalToken{}, wantErr: errUnavailableESDTTransferMetadata},
+	}
+
+	for _, function := range []string{core.BuiltInFunctionESDTNFTTransfer, core.BuiltInFunctionMultiESDTNFTTransfer} {
+		t.Run(function, func(t *testing.T) {
+			for _, testCase := range cases {
+				t.Run(testCase.name, func(t *testing.T) {
+					fixture := newSeamFixture(t, function, "receiver", true)
+					active := fixture.flags.IsFlagEnabledCalled
+					fixture.flags.IsFlagEnabledCalled = func(flag core.EnableEpochFlag) bool {
+						return flag == DynamicEsdtFlag || active(flag)
+					}
+					storage := &seamMetadataStorage{ESDTNFTStorageHandler: fixture.store, metadata: testCase.metadata, err: testCase.err}
+					switch builtin := fixture.builtin.(type) {
+					case *esdtNFTTransfer:
+						fixture.input.Arguments[3] = []byte{0}
+						builtin.esdtStorageHandler = storage
+					case *esdtNFTMultiTransfer:
+						fixture.input.Arguments[6] = []byte{10}
+						builtin.esdtStorageHandler = storage
+					default:
+						t.Fatalf("unexpected builtin %T", builtin)
+					}
+					checks := 0
+					gate := &seamGate{regulated: true, check: func(string, []byte, *vmcommon.ParsedESDTTransfers, *vmcommon.ContractCallInput) error {
+						checks++
+						return nil
+					}}
+
+					output, parsed, err := invokeSeam(t, fixture.builtin, fixture.input, fixture.resolve, gate)
+					require.ErrorIs(t, err, testCase.wantErr)
+					require.Nil(t, output)
+					require.Nil(t, parsed)
+					require.Equal(t, 1, storage.reads)
+					require.Zero(t, checks)
+					require.Zero(t, fixture.writes)
+				})
+			}
+		})
+	}
+}
