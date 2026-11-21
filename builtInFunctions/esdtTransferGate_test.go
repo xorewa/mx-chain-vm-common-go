@@ -73,7 +73,8 @@ func invokeSeam(t *testing.T, builtin vmcommon.BuiltinFunction, input *vmcommon.
 
 type seamAccount struct {
 	*mock.Account
-	f *seamFixture
+	f                   *seamFixture
+	consumeBalanceInput bool
 }
 
 func (a *seamAccount) AccountDataHandler() vmcommon.AccountDataHandler { return a }
@@ -85,7 +86,11 @@ func (a *seamAccount) SaveKeyValue(key, value []byte) error {
 func (a *seamAccount) AddToBalance(value *big.Int) error {
 	a.f.writes++
 	a.f.trace = append(a.f.trace, fmt.Sprintf("add:%x:%s", a.AddressBytes(), value))
-	return a.Account.AddToBalance(value)
+	err := a.Account.AddToBalance(value)
+	if a.consumeBalanceInput {
+		value.SetInt64(0)
+	}
+	return err
 }
 func (a *seamAccount) SubFromBalance(value *big.Int) error {
 	a.f.writes++
@@ -239,12 +244,57 @@ func TestESDTTransferGateOrdinaryDifferential(t *testing.T) {
 					old := newSeamFixture(t, function, side, modern)
 					fresh := newSeamFixture(t, function, side, modern)
 					output, err := old.builtin.ProcessBuiltinFunction(old.sender, old.receiver, old.input)
-					got, parsed, gotErr := invokeSeam(t, fresh.builtin, fresh.input, fresh.resolve, &seamGate{})
+					gate := &seamGate{}
+					if function == core.BuiltInFunctionMultiESDTNFTTransfer {
+						gate.classify = func(_ string, identifiers [][]byte) (bool, error) {
+							require.Equal(t, [][]byte{[]byte(seamFT), []byte(seamNFT), []byte(vmcommon.EGLDIdentifier)}, identifiers)
+							return false, nil
+						}
+					}
+					got, parsed, gotErr := invokeSeam(t, fresh.builtin, fresh.input, fresh.resolve, gate)
 					require.Nil(t, parsed, "ordinary native arm must stay lazy")
 					require.Equal(t, string(old.snapshot(t, output, err)), string(fresh.snapshot(t, got, gotErr)))
 				})
 			}
 		}
+	}
+}
+
+// The account owns its balance input after AddToBalance. The event owns its
+// own amount, regardless of whether native logging serializes now or later.
+func TestESDTTransferGateOrdinaryReceiverAmountOwnership(t *testing.T) {
+	entry := os.Getenv("S1_TRANSFER_ENTRY")
+	if entry == "" {
+		entry = "legacy"
+	}
+	for _, modern := range []bool{false, true} {
+		t.Run(fmt.Sprintf("modern=%t", modern), func(t *testing.T) {
+			f := newSeamFixture(t, core.BuiltInFunctionMultiESDTNFTTransfer, "receiver", modern)
+			f.destination.consumeBalanceInput = true
+
+			var output *vmcommon.VMOutput
+			var err error
+			if entry == "legacy" {
+				output, err = f.builtin.ProcessBuiltinFunction(f.sender, f.receiver, f.input)
+			} else {
+				var parsed *vmcommon.ParsedESDTTransfers
+				output, parsed, err = invokeSeam(t, f.builtin, f.input, f.resolve, &seamGate{})
+				require.Nil(t, parsed)
+			}
+			require.NoError(t, err)
+			require.Equal(t, big.NewInt(25), f.destination.GetBalance())
+			if modern {
+				require.Len(t, output.Logs, 1)
+				require.Len(t, output.Logs[0].Topics, 10)
+				require.Equal(t, []byte(vmcommon.EGLDIdentifier), output.Logs[0].Topics[6])
+				require.Equal(t, []byte{5}, output.Logs[0].Topics[8])
+			} else {
+				require.Len(t, output.Logs, 3)
+				require.Equal(t, []byte(vmcommon.EGLDIdentifier), output.Logs[2].Topics[0])
+				require.Equal(t, []byte{5}, output.Logs[2].Topics[2])
+			}
+			t.Log("NATIVE_SNAPSHOT " + base64.StdEncoding.EncodeToString(f.snapshot(t, output, err)))
+		})
 	}
 }
 
