@@ -271,6 +271,10 @@ func TestQualDRWASupplyGateOrdinaryNativeEquivalence(t *testing.T) {
 			require.Equal(t, native.roles, guarded.roles)
 			require.Equal(t, native.saves, guarded.saves)
 			require.Zero(t, checks)
+			// The native log carries the token and caller from its execution input.
+			// The gated entry must publish those bytes from its own call snapshot.
+			require.NotSame(t, &guarded.input.Arguments[0][0], &got.Logs[0].Topics[0][0])
+			require.NotSame(t, &guarded.input.CallerAddr[0], &got.Logs[0].Address[0])
 		})
 	}
 }
