@@ -2,7 +2,7 @@ package vmcommon
 
 import "math/big"
 
-// DRWASupplyEffect is a detached view of the owning builtin's native parse.
+// DRWASupplyEffect is the DRWA-defined detached view of the owning builtin's native parse.
 // It is not a certificate, a caller-selected authority or a second ledger.
 // PreviousNonce applies only to NFTCreate; Nonce is its actual successor.
 type DRWASupplyEffect struct {
@@ -29,11 +29,11 @@ type DRWASupplyGate interface {
 	IsInterfaceNil() bool
 }
 
-// DRWASupplyAccountResolver binds the native accounts after classification.
+// DRWASupplyAccountResolver is the DRWA-defined adapter for binding native accounts after classification.
 // The detached input is not authority and cannot change the native parse.
 type DRWASupplyAccountResolver func(input *ContractCallInput, regulated bool) (UserAccountHandler, UserAccountHandler, error)
 
-// BuiltinFunctionWithDRWASupplyGate exposes the existing native supply parse.
+// BuiltinFunctionWithDRWASupplyGate is a DRWA-defined extension exposing the existing native supply parse.
 // Legacy BuiltinFunction remains unchanged. Native dispatch must refuse an
 // unsupported regulated operation rather than fall back to that legacy entry.
 type BuiltinFunctionWithDRWASupplyGate interface {

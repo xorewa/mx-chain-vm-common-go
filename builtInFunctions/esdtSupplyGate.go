@@ -15,6 +15,7 @@ import (
 type esdtSupplyAdmission struct {
 	function string
 	gate     vmcommon.DRWASupplyGate
+	checked  bool
 }
 
 func (a *esdtSupplyAdmission) check(account vmcommon.UserAccountHandler, input *vmcommon.ContractCallInput,
@@ -31,7 +32,11 @@ func (a *esdtSupplyAdmission) check(account vmcommon.UserAccountHandler, input *
 	effect := vmcommon.DRWASupplyEffect{TokenIdentifier: bytes.Clone(input.Arguments[0]),
 		RoleAddress: bytes.Clone(account.AddressBytes()), TokenType: tokenType,
 		Nonce: nonce, PreviousNonce: previousNonce, Quantity: new(big.Int).Set(quantity)}
-	return a.gate.CheckSupply(a.function, effect, cloneESDTTransferInput(input))
+	if err := a.gate.CheckSupply(a.function, effect, cloneESDTTransferInput(input)); err != nil {
+		return err
+	}
+	a.checked = true
+	return nil
 }
 
 func executeWithDRWASupplyGate(function string, input *vmcommon.ContractCallInput,
@@ -69,8 +74,14 @@ func executeWithDRWASupplyGate(function string, input *vmcommon.ContractCallInpu
 		return nil, err
 	}
 	output, err := execute(sender, receiver, working, admission)
-	if regulated && err != nil {
-		return nil, err
+	if admission != nil {
+		if err != nil {
+			return nil, err
+		}
+		// The native caller owns rollback. Do not publish an unchecked result.
+		if !admission.checked {
+			return nil, ErrActionNotAllowed
+		}
 	}
 	return output, err
 }

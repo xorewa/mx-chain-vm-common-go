@@ -275,6 +275,45 @@ func TestQualDRWASupplyGateOrdinaryNativeEquivalence(t *testing.T) {
 	}
 }
 
+func TestQualDRWASupplyGateRequiresSuccessfulAdmission(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		regulated bool
+		want      error
+	}{
+		{name: "ordinary callback-free return"},
+		{name: "regulated callback-free return", regulated: true, want: ErrActionNotAllowed},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const function = core.BuiltInFunctionESDTLocalMint
+			input := &vmcommon.ContractCallInput{Function: function}
+			result := &vmcommon.VMOutput{ReturnCode: vmcommon.Ok}
+			gate := &qualSupplyGate{
+				classify: func(string, []byte) (bool, error) { return test.regulated, nil },
+				check: func(string, vmcommon.DRWASupplyEffect, *vmcommon.ContractCallInput) error {
+					t.Fatal("the synthetic callee does not request admission")
+					return nil
+				},
+			}
+			resolve := func(*vmcommon.ContractCallInput, bool) (vmcommon.UserAccountHandler, vmcommon.UserAccountHandler, error) {
+				return nil, nil, nil
+			}
+			execute := func(_, _ vmcommon.UserAccountHandler, _ *vmcommon.ContractCallInput, admission *esdtSupplyAdmission) (*vmcommon.VMOutput, error) {
+				require.Equal(t, test.regulated, admission != nil)
+				return result, nil
+			}
+			out, err := executeWithDRWASupplyGate(function, input, resolve, gate, execute)
+			if test.want != nil {
+				require.ErrorIs(t, err, test.want)
+				require.Nil(t, out)
+				return
+			}
+			require.NoError(t, err)
+			require.Same(t, result, out)
+		})
+	}
+}
+
 func TestQualDRWASupplyGateCreateFamiliesAndNonceExhaustion(t *testing.T) {
 	for _, typ := range []core.ESDTType{core.NonFungibleV2, core.SemiFungible, core.MetaFungible, core.DynamicNFT, core.DynamicSFT, core.DynamicMeta} {
 		t.Run(typ.String(), func(t *testing.T) {
