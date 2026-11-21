@@ -588,8 +588,9 @@ func TestESDTTransferGateMalformedIdentifierPrefixPreservesNativeError(t *testin
 }
 
 func TestESDTTransferGateIncompleteReceiverIdentifierBounds(t *testing.T) {
-	// Exercise the post-parse receiver check using only the count and the
-	// number of available argument slots after the receiver count field.
+	// The optional entry uses this post-parse check for both receiver-shard
+	// and sender-shard layouts. Pass the count and available argument slots after
+	// the layout's prefix, without constructing either input vector.
 	require.NoError(t, checkMultiTransferIdentifierBounds(1, 3))
 	err := checkMultiTransferIdentifierBounds(2, 5)
 	require.ErrorIs(t, err, ErrInvalidArguments)
